@@ -1,0 +1,44 @@
+[package]
+name = "hwinfo"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform hardware information and sensor monitoring (Linux/Windows)"
+license = "MIT"
+repository = ""
+default-run = "hwinfo"
+
+[lib]
+name = "hwinfo"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hwinfo"
+path = "src/bin/hwinfo.rs"
+
+[[bin]]
+name = "hwinfo-gui"
+path = "src/bin/hwinfo-gui.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe"]
+cli = []
+smtp = []
+
+[dependencies]
+sysinfo = "0.39.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = "0.4"
+rayon = "1.12"
+eframe = { version = "0.36", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
