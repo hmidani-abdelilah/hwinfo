@@ -58,7 +58,7 @@ pub fn evaluate(rules: &[AlertRule], sample: &Sample) -> Vec<AlertEvent> {
     events
 }
 
-/// Sensible out-of-the-box rules: keep temperatures and voltages in check.
+/// Sensible out-of-the-box rules: keep temperatures, voltages, and loads in check.
 pub fn default_rules() -> Vec<AlertRule> {
     vec![
         AlertRule {
@@ -72,6 +72,18 @@ pub fn default_rules() -> Vec<AlertRule> {
             name_contains: String::new(),
             min: Some(0.4),
             max: Some(5.0),
+        },
+        AlertRule {
+            kind: Some(SensorKind::Load),
+            name_contains: String::new(),
+            min: None,
+            max: Some(98.0),
+        },
+        AlertRule {
+            kind: Some(SensorKind::Voltage),
+            name_contains: "12V".into(),
+            min: Some(11.4),
+            max: None,
         },
     ]
 }
@@ -160,5 +172,61 @@ mod tests {
             96.0,
         )]);
         assert_eq!(evaluate(&default_rules(), &s).len(), 1);
+    }
+
+    #[test]
+    fn default_rules_flag_high_load() {
+        let s = sample(vec![SensorReading::new(
+            "CPU Total Load",
+            SensorKind::Load,
+            99.5,
+        )]);
+        let events = evaluate(&default_rules(), &s);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].message.contains("above 98"));
+    }
+
+    #[test]
+    fn normal_load_does_not_trigger() {
+        let s = sample(vec![SensorReading::new(
+            "CPU Total Load",
+            SensorKind::Load,
+            50.0,
+        )]);
+        assert!(evaluate(&default_rules(), &s).is_empty());
+    }
+
+    #[test]
+    fn twelve_volt_rail_below_threshold_triggers() {
+        let rules = vec![AlertRule {
+            kind: Some(SensorKind::Voltage),
+            name_contains: "12V".into(),
+            min: Some(11.4),
+            max: None,
+        }];
+        let s = sample(vec![SensorReading::new(
+            "+12V Rail",
+            SensorKind::Voltage,
+            11.0,
+        )]);
+        let events = evaluate(&rules, &s);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].message.contains("below 11.4"));
+    }
+
+    #[test]
+    fn twelve_volt_rail_normal_is_silent() {
+        let rules = vec![AlertRule {
+            kind: Some(SensorKind::Voltage),
+            name_contains: "12V".into(),
+            min: Some(11.4),
+            max: None,
+        }];
+        let s = sample(vec![SensorReading::new(
+            "+12V Rail",
+            SensorKind::Voltage,
+            12.1,
+        )]);
+        assert!(evaluate(&rules, &s).is_empty());
     }
 }

@@ -13,6 +13,24 @@ pub use linux::LinuxCollector as DefaultCollector;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
+mod windows_cpuid;
+#[cfg(target_os = "windows")]
+mod windows_smbios;
+#[cfg(target_os = "windows")]
+mod windows_smart;
+#[cfg(target_os = "windows")]
+mod windows_gpu_detail;
+#[cfg(target_os = "windows")]
+mod windows_hwmon;
+#[cfg(target_os = "windows")]
+mod windows_ids;
+#[cfg(target_os = "windows")]
+mod windows_monitor;
+#[cfg(target_os = "windows")]
+mod windows_usb;
+#[cfg(target_os = "windows")]
+mod windows_pcie;
+#[cfg(target_os = "windows")]
 pub use windows::WindowsCollector as DefaultCollector;
 
 /// Sections derived purely from `sysinfo`; shared by both platforms so the

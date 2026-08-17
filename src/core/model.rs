@@ -147,7 +147,7 @@ pub struct SensorTrack {
 }
 
 impl SensorTrack {
-    const MAX_HISTORY: usize = 300;
+    const MAX_HISTORY: usize = 50;
 
     pub fn new(name: String, kind: SensorKind, unit: String) -> Self {
         SensorTrack {

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui;
 
@@ -9,6 +9,46 @@ use crate::core::collector::Collector;
 use crate::core::logging;
 use crate::core::model::{DeviceInfo, Sample, SensorKind, SensorTrack};
 use crate::platform::DefaultCollector;
+
+enum WorkerEvent {
+    Tick(Sample),
+}
+
+struct SensorWorker {
+    rx: Receiver<WorkerEvent>,
+    _handle: std::thread::JoinHandle<()>,
+}
+
+impl SensorWorker {
+    fn start(collector: DefaultCollector, interval: Duration) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("hwinfo-sensor".into())
+            .spawn(move || {
+                let mut collector = collector;
+                loop {
+                    std::thread::sleep(interval);
+                    let sample = collector.refresh();
+                    if tx.send(WorkerEvent::Tick(sample)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("failed to spawn sensor worker thread");
+        SensorWorker {
+            rx,
+            _handle: handle,
+        }
+    }
+
+    fn try_recv(&self) -> Option<Sample> {
+        let mut latest = None;
+        while let Ok(WorkerEvent::Tick(sample)) = self.rx.try_recv() {
+            latest = Some(sample);
+        }
+        latest
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -73,35 +113,37 @@ impl BenchState {
 }
 
 pub struct HwApp {
-    collector: DefaultCollector,
+    summary: DeviceInfo,
     tracks: HashMap<String, SensorTrack>,
     tab: Tab,
-    interval: Duration,
-    last_refresh: Instant,
     last_sample: Sample,
     bench: BenchState,
     alerts: Vec<crate::core::alerts::AlertEvent>,
+    worker: SensorWorker,
 }
 
 impl HwApp {
     pub fn new(interval: Duration) -> Self {
         let mut collector = DefaultCollector::new();
-        let sample = collector.refresh();
+        let summary = collector.summary().clone();
+        let worker = SensorWorker::start(collector, interval);
+        let sample = Sample {
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            sensors: Vec::new(),
+        };
         let tracks = build_tracks(&sample);
         HwApp {
-            collector,
+            summary,
             tracks,
             tab: Tab::Summary,
-            interval,
-            last_refresh: Instant::now(),
             last_sample: sample,
             bench: BenchState::idle(),
             alerts: Vec::new(),
+            worker,
         }
     }
 
-    fn tick(&mut self) {
-        let sample = self.collector.refresh();
+    fn tick(&mut self, sample: Sample) {
         for reading in &sample.sensors {
             let key = sensor_key(reading.kind, &reading.name);
             let track = self.tracks.entry(key).or_insert_with(|| {
@@ -119,14 +161,13 @@ impl HwApp {
     fn export(&mut self, ext: &str) {
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
         let path = format!("hwinfo_report_{stamp}.{ext}");
-        let summary = self.collector.summary();
         let result = match ext {
-            "json" => crate::export::report::to_json(summary, &self.last_sample)
+            "json" => crate::export::report::to_json(&self.summary, &self.last_sample)
                 .map_err(|e| e.to_string()),
-            "html" => Ok(crate::export::report::to_html(summary, &self.last_sample)),
-            "csv" => Ok(crate::export::report::to_csv(summary, &self.last_sample)),
-            "xml" => Ok(crate::export::report::to_xml(summary, &self.last_sample)),
-            _ => Ok(crate::export::report::to_txt(summary, &self.last_sample)),
+            "html" => Ok(crate::export::report::to_html(&self.summary, &self.last_sample)),
+            "csv" => Ok(crate::export::report::to_csv(&self.summary, &self.last_sample)),
+            "xml" => Ok(crate::export::report::to_xml(&self.summary, &self.last_sample)),
+            _ => Ok(crate::export::report::to_txt(&self.summary, &self.last_sample)),
         };
         match result.and_then(|content| std::fs::write(&path, content).map_err(|e| e.to_string())) {
             Ok(()) => logging::info(format!("report written to {path}")),
@@ -138,8 +179,7 @@ impl HwApp {
     fn email_report(&mut self) {
         match crate::core::email::SmtpConfig::from_env() {
             Ok(config) => {
-                let summary = self.collector.summary();
-                let body = crate::export::report::to_txt(summary, &self.last_sample);
+                let body = crate::export::report::to_txt(&self.summary, &self.last_sample);
                 let subject = format!(
                     "hwinfo report {}",
                     chrono::Local::now().format("%Y-%m-%d %H:%M")
@@ -203,10 +243,10 @@ fn build_tracks(sample: &Sample) -> HashMap<String, SensorTrack> {
 impl eframe::App for HwApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.bench.drain();
-        if self.last_refresh.elapsed() >= self.interval {
-            self.tick();
+        if let Some(sample) = self.worker.try_recv() {
+            self.tick(sample);
         }
-        ctx.request_repaint_after(self.interval);
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -248,10 +288,10 @@ impl eframe::App for HwApp {
                         }
                     });
                 });
-                draw_overview_bar(ui, self.collector.summary());
+                draw_overview_bar(ui, &self.summary);
             });
             match self.tab {
-                Tab::Summary => draw_summary(ui, self.collector.summary()),
+                Tab::Summary => draw_summary(ui, &self.summary),
                 Tab::Sensors => draw_sensors(ui, &self.tracks),
                 Tab::Bench => draw_bench(ui, &mut self.bench),
                 Tab::Log => draw_log(ui),

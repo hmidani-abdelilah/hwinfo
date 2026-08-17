@@ -1,8 +1,13 @@
+use std::time::Instant;
 use sysinfo::{Components, Disks, Networks, System};
 
 use crate::core::collector::Collector;
 use crate::core::model::{Category, DeviceInfo, Sample, Section, SensorKind, SensorReading};
 use crate::platform::{captured_at, sysinfo_sections};
+use crate::platform::{
+    windows_cpuid, windows_gpu_detail, windows_hwmon, windows_monitor, windows_pcie,
+    windows_smart, windows_smbios, windows_usb,
+};
 
 /// Best-effort GPU name from the display class registry key.
 fn gpu_section() -> Section {
@@ -39,10 +44,121 @@ fn gpu_section() -> Section {
     sec
 }
 
+#[repr(C)]
+struct SystemPowerStatus {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    _reserved: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+unsafe extern "system" {
+    fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+}
+
+fn battery_sensors() -> Vec<SensorReading> {
+    let mut sensors = Vec::new();
+    let mut status = SystemPowerStatus {
+        ac_line_status: 0,
+        battery_flag: 0,
+        battery_life_percent: 0,
+        _reserved: 0,
+        battery_life_time: 0,
+        battery_full_life_time: 0,
+    };
+    // SAFETY: GetSystemPowerStatus is a simple Win32 call with a small fixed-size struct.
+    let ok = unsafe { GetSystemPowerStatus(&mut status) };
+    if ok == 0 {
+        return sensors;
+    }
+    if status.battery_life_percent < 255 {
+        sensors.push(SensorReading::new(
+            "Battery Charge",
+            SensorKind::Load,
+            status.battery_life_percent as f32,
+        ));
+    }
+    if status.battery_life_time > 0 && status.battery_life_time < 0xFFFF_FFFF {
+        let hours = status.battery_life_time as f32 / 3600.0;
+        sensors.push(SensorReading {
+            name: "Battery Remaining".into(),
+            kind: SensorKind::Current,
+            unit: "h".into(),
+            value: hours,
+        });
+    }
+    let charging = status.ac_line_status == 1;
+    sensors.push(SensorReading {
+        name: "Battery AC".into(),
+        kind: SensorKind::Current,
+        unit: "".into(),
+        value: if charging { 1.0 } else { 0.0 },
+    });
+    sensors
+}
+
+fn wmi_thermal_zone_temperatures() -> Vec<SensorReading> {
+    use std::process::Command;
+
+    let output = match Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance MSAcpi_ThermalZoneTemperature -Namespace root/WMI \
+             -ErrorAction SilentlyContinue | \
+             ForEach-Object { \"$($_.InstanceName)|$($_.CurrentTemperature)\" }",
+        ])
+        .output()
+    {
+        Ok(o) if o.status.success() => o.stdout,
+        _ => return Vec::new(),
+    };
+
+    let text = String::from_utf8_lossy(&output);
+    let mut sensors = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((zone, temp_raw)) = line.rsplit_once('|')
+            && let Ok(temp_tenths) = temp_raw.trim().parse::<f32>()
+        {
+            let celsius = temp_tenths / 10.0 - 273.15;
+            if celsius > 0.0 && celsius < 150.0 {
+                let zone_name = zone
+                    .rsplit('\\')
+                    .next()
+                    .unwrap_or("ThermalZone");
+                sensors.push(SensorReading::new(
+                    format!("{zone_name} Temperature"),
+                    SensorKind::Temperature,
+                    celsius,
+                ));
+            }
+        }
+    }
+    sensors
+}
+
+type NetSnapshot = std::collections::HashMap<String, (u64, u64)>;
+
 pub struct WindowsCollector {
     sys: System,
     components: Components,
+    networks: Networks,
+    net_prev: Option<(NetSnapshot, Instant)>,
+    smart_prev: Option<Instant>,
     summary: DeviceInfo,
+}
+
+impl Default for WindowsCollector {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WindowsCollector {
@@ -55,10 +171,134 @@ impl WindowsCollector {
         let components = Components::new_with_refreshed_list();
 
         let mut sections = sysinfo_sections(&sys, &disks, &networks);
+
         let gpu = gpu_section();
         if !gpu.is_empty() {
             sections.push(gpu);
         }
+
+        let cpu_detail = windows_cpuid::cpu_info_section();
+        if !cpu_detail.is_empty()
+            && let Some(cpu_sec) = sections.iter_mut().find(|s| s.category == Category::Cpu)
+        {
+            for entry in &cpu_detail.entries {
+                if !cpu_sec.entries.iter().any(|e| e.label == entry.label) {
+                    cpu_sec.push(entry.label.clone(), entry.value.clone());
+                }
+            }
+        }
+
+        let smbios = windows_smbios::smbios_sections();
+        for sec in &smbios {
+            if !sec.is_empty() {
+                if let Some(existing) = sections
+                    .iter_mut()
+                    .find(|s| s.category == sec.category)
+                {
+                    for entry in &sec.entries {
+                        if !existing.entries.iter().any(|e| e.label == entry.label) {
+                            existing.push(entry.label.clone(), entry.value.clone());
+                        }
+                    }
+                } else {
+                    sections.push(sec.clone());
+                }
+            }
+        }
+
+        let mem_modules = windows_smbios::smbios_memory_modules();
+        if !mem_modules.is_empty()
+            && let Some(mem_sec) = sections.iter_mut().find(|s| s.category == Category::Memory)
+        {
+            for (i, module) in mem_modules.iter().enumerate() {
+                let mut detail = format!("{} {} @ {}", module.size, module.kind, module.speed);
+                if !module.configured_speed.is_empty()
+                    && module.configured_speed != module.speed
+                {
+                    detail.push_str(&format!(" (configured: {})", module.configured_speed));
+                }
+                mem_sec.push(format!("Module {}", i + 1), detail);
+                if !module.manufacturer.is_empty() {
+                    mem_sec.push(
+                        format!("Module {} Manufacturer", i + 1),
+                        module.manufacturer.clone(),
+                    );
+                }
+                if !module.part_number.is_empty() {
+                    mem_sec.push(
+                        format!("Module {} Part Number", i + 1),
+                        module.part_number.clone(),
+                    );
+                }
+            }
+            crate::log_info!(
+                "memory: {} populated modules via SMBIOS",
+                mem_modules.len()
+            );
+        }
+
+        windows_smart::enrich_storage_section(&mut sections);
+        windows_gpu_detail::enrich_gpu_section(&mut sections);
+
+        let monitor_secs = windows_monitor::monitor_sections();
+        for sec in &monitor_secs {
+            if !sec.is_empty() {
+                if let Some(existing) = sections
+                    .iter_mut()
+                    .find(|s| s.category == sec.category)
+                {
+                    for entry in &sec.entries {
+                        if !existing.entries.iter().any(|e| e.label == entry.label) {
+                            existing.push(entry.label.clone(), entry.value.clone());
+                        }
+                    }
+                } else {
+                    sections.push(sec.clone());
+                }
+            }
+        }
+
+        let usb_secs = windows_usb::usb_device_sections();
+        for sec in &usb_secs {
+            if !sec.is_empty() {
+                if let Some(existing) = sections
+                    .iter_mut()
+                    .find(|s| s.category == sec.category)
+                {
+                    for entry in &sec.entries {
+                        if !existing.entries.iter().any(|e| e.label == entry.label) {
+                            existing.push(entry.label.clone(), entry.value.clone());
+                        }
+                    }
+                } else {
+                    sections.push(sec.clone());
+                }
+            }
+        }
+
+        let pci_secs = windows_pcie::pci_device_sections();
+        for sec in &pci_secs {
+            if !sec.is_empty() {
+                if let Some(existing) = sections
+                    .iter_mut()
+                    .find(|s| s.category == sec.category)
+                {
+                    for entry in &sec.entries {
+                        if !existing.entries.iter().any(|e| e.label == entry.label) {
+                            existing.push(entry.label.clone(), entry.value.clone());
+                        }
+                    }
+                } else {
+                    sections.push(sec.clone());
+                }
+            }
+        }
+
+        let driver_status = windows_gpu_detail::gpu_driver_status();
+        for status in &driver_status {
+            crate::log_info!("GPU driver: {status}");
+        }
+
         crate::log_info!("thermal components detected: {}", components.len());
 
         let summary = DeviceInfo {
@@ -68,6 +308,9 @@ impl WindowsCollector {
         WindowsCollector {
             sys,
             components,
+            networks,
+            net_prev: None,
+            smart_prev: None,
             summary,
         }
     }
@@ -83,6 +326,7 @@ impl Collector for WindowsCollector {
         self.sys.refresh_memory();
         self.components.refresh(false);
 
+        let now = Instant::now();
         let mut sensors: Vec<SensorReading> = Vec::new();
 
         let mut total_load: f32 = 0.0;
@@ -94,6 +338,15 @@ impl Collector for WindowsCollector {
                 SensorKind::Load,
                 load,
             ));
+            let freq_mhz = cpu.frequency();
+            if freq_mhz > 0 {
+                sensors.push(SensorReading {
+                    name: format!("CPU #{i} Clock"),
+                    kind: SensorKind::Frequency,
+                    unit: "MHz".into(),
+                    value: freq_mhz as f32,
+                });
+            }
         }
         let n = self.sys.cpus().len().max(1) as f32;
         sensors.push(SensorReading::new(
@@ -118,13 +371,154 @@ impl Collector for WindowsCollector {
             });
         }
 
+        let mut has_temp = false;
         for component in &self.components {
+            let Some(temp) = component.temperature() else {
+                crate::log_debug!(
+                    "skipping component with no temperature: {}",
+                    component.label()
+                );
+                continue;
+            };
+            has_temp = true;
             sensors.push(SensorReading::new(
                 component.label().to_string(),
                 SensorKind::Temperature,
-                component.temperature(),
+                temp,
             ));
         }
+
+        if !has_temp {
+            sensors.extend(wmi_thermal_zone_temperatures());
+        }
+
+        sensors.extend(battery_sensors());
+
+        sensors.extend(windows_gpu_detail::gpu_sensors());
+        sensors.extend(windows_hwmon::hwmon_sensors());
+
+        let smart_due = self
+            .smart_prev
+            .map(|t| now.duration_since(t).as_secs() >= 30)
+            .unwrap_or(true);
+        if smart_due {
+            let drives = windows_smart::enumerate_physical_drives();
+            for &drive_idx in &drives {
+                if let Some(smart) = windows_smart::smart_info_windows(drive_idx) {
+                    let tag = format!("Drive{drive_idx}");
+                    if let Some(temp) = smart.temperature {
+                        sensors.push(SensorReading::new(
+                            format!("{tag} Temperature"),
+                            SensorKind::Temperature,
+                            temp as f32,
+                        ));
+                    }
+                    if let Some(hours) = smart.power_on_hours {
+                        sensors.push(SensorReading {
+                            name: format!("{tag} Power-On Hours"),
+                            kind: SensorKind::Current,
+                            unit: "h".into(),
+                            value: hours as f32,
+                        });
+                    }
+                    if let Some(pct) = smart.nvme_percentage_used {
+                        sensors.push(SensorReading::new(
+                            format!("{tag} NVMe Wear"),
+                            SensorKind::Load,
+                            pct,
+                        ));
+                    }
+                    if let Some(tbw) = smart.nvme_total_bytes_written {
+                        sensors.push(SensorReading {
+                            name: format!("{tag} Total Written"),
+                            kind: SensorKind::Current,
+                            unit: "GB".into(),
+                            value: tbw as f32 / 1_000_000_000.0,
+                        });
+                    }
+                    if let Some(tbr) = smart.nvme_total_bytes_read {
+                        sensors.push(SensorReading {
+                            name: format!("{tag} Total Read"),
+                            kind: SensorKind::Current,
+                            unit: "GB".into(),
+                            value: tbr as f32 / 1_000_000_000.0,
+                        });
+                    }
+                    if let Some(power) = smart.nvme_max_power_w {
+                        sensors.push(SensorReading::new(
+                            format!("{tag} Max Power"),
+                            SensorKind::Power,
+                            power,
+                        ));
+                    }
+                    if let Some(cycles) = smart.nvme_power_cycles {
+                        sensors.push(SensorReading {
+                            name: format!("{tag} Power Cycles"),
+                            kind: SensorKind::Current,
+                            unit: String::new(),
+                            value: cycles as f32,
+                        });
+                    }
+                    if let Some(spare) = smart.nvme_available_spare {
+                        sensors.push(SensorReading::new(
+                            format!("{tag} NVMe Spare"),
+                            SensorKind::Load,
+                            spare,
+                        ));
+                    }
+                    if let Some(media_errs) = smart.nvme_media_errors {
+                        sensors.push(SensorReading {
+                            name: format!("{tag} Media Errors"),
+                            kind: SensorKind::Current,
+                            unit: String::new(),
+                            value: media_errs as f32,
+                        });
+                    }
+                    if let Some(shutdowns) = smart.nvme_unsafe_shutdowns {
+                        sensors.push(SensorReading {
+                            name: format!("{tag} Unsafe Shutdowns"),
+                            kind: SensorKind::Current,
+                            unit: String::new(),
+                            value: shutdowns as f32,
+                        });
+                    }
+                }
+            }
+            self.smart_prev = Some(now);
+        }
+
+        self.networks.refresh(true);
+        let mut current_net: std::collections::HashMap<String, (u64, u64)> =
+            std::collections::HashMap::new();
+        for (name, data) in self.networks.iter() {
+            current_net.insert(name.clone(), (data.received(), data.transmitted()));
+        }
+        if let Some((ref prev, ref prev_time)) = self.net_prev {
+            let dt = now.duration_since(*prev_time).as_secs_f64();
+            if dt > 0.5 {
+                for (name, (rx, tx)) in &current_net {
+                    if let Some(&(prev_rx, prev_tx)) = prev.get(name) {
+                        let raw_rx = (*rx as f64 - prev_rx as f64) / dt;
+                        let raw_tx = (*tx as f64 - prev_tx as f64) / dt;
+                        let rx_rate = raw_rx.max(0.0);
+                        let tx_rate = raw_tx.max(0.0);
+                        sensors.push(SensorReading {
+                            name: format!("{name} Rx Rate"),
+                            kind: SensorKind::Current,
+                            unit: "KB/s".into(),
+                            value: (rx_rate / 1024.0) as f32,
+                        });
+                        sensors.push(SensorReading {
+                            name: format!("{name} Tx Rate"),
+                            kind: SensorKind::Current,
+                            unit: "KB/s".into(),
+                            value: (tx_rate / 1024.0) as f32,
+                        });
+                    }
+                }
+            }
+        }
+        self.net_prev = Some((current_net, now));
 
         Sample {
             timestamp_ms: chrono::Utc::now().timestamp_millis(),
