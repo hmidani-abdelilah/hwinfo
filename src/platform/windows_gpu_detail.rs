@@ -131,6 +131,27 @@ fn registry_gpu_enrichment() -> Vec<(String, String)> {
             detail.push_str(&format!("  Date: {driver_date}"));
         }
 
+        if let Some((gpu_name, eu, alu, xe)) = intel_gpu_arch_info(&sub_ids) {
+            entries.push((format!("{name} Codename"), gpu_name));
+            entries.push((
+                format!("{name} Architecture"),
+                format!("{eu} EUs, {alu} ALUs, {xe} Xe Cores"),
+            ));
+        }
+
+        let bar_path = format!(r"SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\{index:04}");
+        if let Ok(bar_key) = hklm.open_subkey(&bar_path) {
+            if bar_key.get_value::<String, _>("EnableResizableBAR").is_ok() {
+                entries.push((format!("{name} ReBAR"), "Supported (registry key found)".to_string()));
+            }
+            let pfn: Result<String, _> = bar_key.get_value("PrefetchMemoryLength");
+            if let Ok(size_str) = pfn
+                && !size_str.is_empty()
+            {
+                entries.push((format!("{name} BAR Size"), size_str));
+            }
+        }
+
         entries.push((name, detail));
     }
     entries

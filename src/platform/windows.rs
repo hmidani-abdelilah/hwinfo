@@ -6,7 +6,7 @@ use crate::core::model::{Category, DeviceInfo, Sample, Section, SensorKind, Sens
 use crate::platform::{captured_at, sysinfo_sections};
 use crate::platform::{
     windows_cpuid, windows_gpu_detail, windows_hwmon, windows_monitor, windows_pcie,
-    windows_smart, windows_smbios, windows_usb,
+    windows_smart, windows_smbios, windows_sound, windows_usb,
 };
 
 /// Best-effort GPU name from the display class registry key.
@@ -144,7 +144,202 @@ fn wmi_thermal_zone_temperatures() -> Vec<SensorReading> {
     sensors
 }
 
+fn wmi_dram_frequency_sensor() -> Option<SensorReading> {
+    use std::process::Command;
+    let output = match Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | \
+             Select-Object -First 1 -ExpandProperty Speed",
+        ])
+        .output()
+    {
+        Ok(o) if o.status.success() => o.stdout,
+        _ => return None,
+    };
+    let text = String::from_utf8_lossy(&output).trim().to_string();
+    let speed: f32 = text.parse().ok()?;
+    if speed > 0.0 {
+        Some(SensorReading {
+            name: "DRAM Frequency".into(),
+            kind: SensorKind::Frequency,
+            unit: "MHz".into(),
+            value: speed,
+        })
+    } else {
+        None
+    }
+}
+
 type NetSnapshot = std::collections::HashMap<String, (u64, u64)>;
+
+fn enrich_network_sections(sections: &mut [Section]) {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let Ok(base) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}",
+    ) else {
+        return;
+    };
+
+    let mut net_map: std::collections::HashMap<String, Section> = std::collections::HashMap::new();
+
+    for idx in 0..64u32 {
+        let Ok(key) = base.open_subkey(format!("{idx:04}")) else {
+            continue;
+        };
+        let driver_desc: Result<String, _> = key.get_value("DriverDesc");
+        let Ok(name) = driver_desc else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+
+        let mac: Result<String, _> = key.get_value("NetworkAddress");
+        let speed: Result<String, _> = key.get_value("Speed");
+        let driver_ver: Result<String, _> = key.get_value("DriverVersion");
+        let driver_date: Result<String, _> = key.get_value("DriverDate");
+        let mfg: Result<String, _> = key.get_value("Manufacturer");
+        let _driver_prov: Result<String, _> = key.get_value("DriverProviderName");
+
+        let display_speed = match speed.as_deref() {
+            Ok("0") => None,
+            Ok(s) if !s.is_empty() => Some(format!("{} bps", s)),
+            _ => {
+                let media_type: Result<String, _> = key.get_value("MediaType");
+                let conn_type: Result<String, _> = key.get_value("NetConnectionID");
+                match (conn_type, media_type) {
+                    (Result::Ok(ct), _) if !ct.is_empty() => Some(ct),
+                    _ => None,
+                }
+            }
+        };
+
+        if mac.as_deref().ok().map(|s| s.len()).unwrap_or(0) < 12
+            && speed.is_err()
+            && driver_ver.is_err()
+        {
+            continue;
+        }
+
+        let mut sec = Section::new(Category::Network);
+        if let Result::Ok(m) = mac
+            && m.len() >= 12
+        {
+            let formatted: String = m
+                .as_bytes()
+                .chunks(2)
+                .map(|c| std::str::from_utf8(c).unwrap_or("?"))
+                .collect::<Vec<_>>()
+                .join(":");
+            sec.push("MAC Address", formatted);
+        }
+        if let Some(s) = display_speed {
+            sec.push("Link Speed", s);
+        }
+        if let Result::Ok(v) = driver_ver {
+            sec.push("Driver Version", v);
+        }
+        if let Result::Ok(d) = driver_date {
+            sec.push("Driver Date", d);
+        }
+        if let Result::Ok(m) = mfg
+            && !m.is_empty()
+        {
+            sec.push("Manufacturer", m);
+        }
+
+        if !sec.is_empty() {
+            net_map.insert(name, sec);
+        }
+    }
+
+    for sec in sections.iter_mut().filter(|s| s.category == Category::Network) {
+        for entry in sec.entries.clone() {
+            if let Some(net_sec) = net_map.get_mut(&entry.label) {
+                for ne in net_sec.entries.clone() {
+                    if !sec.entries.iter().any(|e| e.label == ne.label) {
+                        sec.push(ne.label, ne.value);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn system_security_info() -> Vec<(String, String)> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+    let mut info = Vec::new();
+
+    if let Result::Ok(hklm) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(
+        r"SYSTEM\CurrentControlSet\Control",
+    ) && let Result::Ok(val) = hklm.get_value::<String, _>("PEFirmwareType")
+    {
+        let fw = match val.trim() {
+            "1" => "UEFI",
+            "2" => "Legacy BIOS",
+            _ => &val,
+        };
+        info.push(("UEFI Boot".into(), fw.into()));
+    }
+
+    if let Result::Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(
+        r"SYSTEM\CurrentControlSet\Control\SecureBoot\State",
+    ) {
+        let sb: Result<u32, _> = key.get_value("UEFISecureBootEnabled");
+        let val = match sb {
+            Ok(1) => "Enabled",
+            Ok(_) => "Disabled",
+            Err(_) => "Unknown",
+        };
+        info.push(("Secure Boot".into(), val.into()));
+    }
+
+    if let Result::Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(
+        r"SYSTEM\CurrentControlSet\Control\DeviceGuard",
+    ) {
+        let hvci: Result<u32, _> = key.get_value("EnableVirtualizationBasedSecurity");
+        let val = match hvci {
+            Ok(1) => "Enabled",
+            Ok(_) => "Disabled",
+            Err(_) => "Unknown",
+        };
+        info.push(("Virtualization Based Security".into(), val.into()));
+    }
+
+    if let Ok(user) = std::env::var("USERNAME")
+        && !user.is_empty()
+    {
+        info.push(("Username".into(), user));
+    }
+
+    if let Result::Ok(hklm) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+    ) {
+        let product: Result<String, _> = hklm.get_value("ProductName");
+        if let Result::Ok(p) = product
+            && !p.is_empty()
+        {
+            info.push(("Product Name".into(), p));
+        }
+        let build: Result<String, _> = hklm.get_value("CurrentBuild");
+        if let Result::Ok(b) = build {
+            let ubr: Result<u32, _> = hklm.get_value("UBR");
+            let display = match ubr {
+                Ok(ubr_val) => format!("{}.{}", b, ubr_val),
+                Err(_) => b,
+            };
+            info.push(("Build Number".into(), display));
+        }
+    }
+
+    info
+}
 
 pub struct WindowsCollector {
     sys: System,
@@ -171,6 +366,15 @@ impl WindowsCollector {
         let components = Components::new_with_refreshed_list();
 
         let mut sections = sysinfo_sections(&sys, &disks, &networks);
+
+        if let Some(sys_sec) = sections.iter_mut().find(|s| s.category == Category::System) {
+            let sec_info = system_security_info();
+            for (label, value) in &sec_info {
+                if !sys_sec.entries.iter().any(|e| e.label == *label) {
+                    sys_sec.push(label.clone(), value.clone());
+                }
+            }
+        }
 
         let gpu = gpu_section();
         if !gpu.is_empty() {
@@ -228,6 +432,42 @@ impl WindowsCollector {
                     mem_sec.push(
                         format!("Module {} Part Number", i + 1),
                         module.part_number.clone(),
+                    );
+                }
+                if !module.serial_number.is_empty() {
+                    mem_sec.push(
+                        format!("Module {} Serial", i + 1),
+                        module.serial_number.clone(),
+                    );
+                }
+                if !module.voltage.is_empty() && module.voltage != "Unknown" {
+                    mem_sec.push(
+                        format!("Module {} Voltage", i + 1),
+                        module.voltage.clone(),
+                    );
+                }
+                if !module.ranks.is_empty() && module.ranks != "Unknown" {
+                    mem_sec.push(
+                        format!("Module {} Ranks", i + 1),
+                        module.ranks.clone(),
+                    );
+                }
+                if !module.bus_width.is_empty() && module.bus_width != "Unknown" {
+                    mem_sec.push(
+                        format!("Module {} Bus Width", i + 1),
+                        module.bus_width.clone(),
+                    );
+                }
+                if !module.supported_cas_latencies.is_empty() {
+                    mem_sec.push(
+                        format!("Module {} CAS Latencies", i + 1),
+                        module.supported_cas_latencies.clone(),
+                    );
+                }
+                for (freq, timings) in &module.timing_profiles {
+                    mem_sec.push(
+                        format!("Module {} @ {freq}", i + 1),
+                        timings.clone(),
                     );
                 }
             }
@@ -299,6 +539,15 @@ impl WindowsCollector {
             crate::log_info!("GPU driver: {status}");
         }
 
+        let sound_secs = windows_sound::sound_sections();
+        for sec in &sound_secs {
+            if !sec.is_empty() {
+                sections.push(sec.clone());
+            }
+        }
+
+        enrich_network_sections(&mut sections);
+
         crate::log_info!("thermal components detected: {}", components.len());
 
         let summary = DeviceInfo {
@@ -369,6 +618,10 @@ impl Collector for WindowsCollector {
                 unit: "GiB".into(),
                 value: mem_used as f32 / (1024.0 * 1024.0 * 1024.0),
             });
+        }
+
+        if let Some(reading) = wmi_dram_frequency_sensor() {
+            sensors.push(reading);
         }
 
         let mut has_temp = false;

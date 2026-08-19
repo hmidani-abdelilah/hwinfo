@@ -18,15 +18,38 @@ fn print_summary(info: &DeviceInfo) {
 }
 
 fn print_sensors(sample: &hwinfo::core::model::Sample) {
+    use hwinfo::core::model::SensorKind;
+
     let mut rows: Vec<_> = sample.sensors.iter().collect();
     rows.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
-    println!("[Sensors]");
-    for sensor in rows {
+
+    let header = format!("{:<4} {:<34} {:>12} {:>8}", "Kind", "Sensor", "Value", "Unit");
+    println!("\x1b[1m{header}\x1b[0m");
+    println!("{}", "-".repeat(header.len()));
+
+    let mut last_kind: Option<SensorKind> = None;
+    for sensor in &rows {
+        if last_kind.as_ref() != Some(&sensor.kind) {
+            if last_kind.is_some() {
+                println!();
+            }
+            last_kind = Some(sensor.kind);
+        }
+        let kind_tag = match sensor.kind {
+            SensorKind::Temperature => "TEMP",
+            SensorKind::Fan => "FAN ",
+            SensorKind::Voltage => "VOLT",
+            SensorKind::Load => "LOAD",
+            SensorKind::Frequency => "FREQ",
+            SensorKind::Power => "POWR",
+            SensorKind::Current => "CURR",
+        };
         println!(
-            "  {:32} {:>10.2} {}",
+            "{kind_tag} {:<34} {:>12.2} {:>8}",
             sensor.name, sensor.value, sensor.unit
         );
     }
+    println!();
 }
 
 fn append_csv_sample(path: &str, sample: &hwinfo::core::model::Sample) {
@@ -81,6 +104,7 @@ fn usage(program: &str) -> String {
         "hwinfo - cross-platform hardware information and monitoring\n\n\
          Usage: {program} [options]\n\n\
          Options:\n\
+         \x20 -V, --version         show version\n\
          \x20 --monitor [count]     stream sensor readings every interval\n\
          \x20 --interval-ms <n>     sampling interval in ms (default 1000)\n\
          \x20 --export <fmt> [path] write a report: txt | json | html | csv | xml (default path hwinfo_report.<fmt>)\n\
@@ -134,6 +158,10 @@ fn run() -> Result<(), String> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!("{}", usage(program));
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("hwinfo {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "--monitor" => {

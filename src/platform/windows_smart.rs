@@ -188,6 +188,9 @@ pub struct SmartInfo {
     pub nvme_hmb_preferred_kb: Option<u32>,
     pub nvme_hmb_max_kb: Option<u32>,
     pub nvme_total_bytes_read: Option<u64>,
+    pub nvme_version: Option<String>,
+    pub nvme_ctrl_id: Option<u16>,
+    pub nvme_controller: Option<String>,
 }
 
 unsafe extern "system" {
@@ -510,6 +513,24 @@ fn query_nvme_smart(handle: *mut c_void) -> Option<SmartInfo> {
         }
     }
 
+    if id_buf.len() >= 84 {
+        let ver_raw = u32::from_le_bytes([id_buf[80], id_buf[81], id_buf[82], id_buf[83]]);
+        let minor = (ver_raw >> 16) & 0xFF;
+        let major = (ver_raw >> 8) & 0xFF;
+        let micro = ver_raw & 0xFF;
+        if major > 0 || minor > 0 {
+            info.nvme_version = Some(format!("{major}.{minor}.{micro}"));
+        }
+    }
+    if id_buf.len() >= 79 {
+        let ctrl_id = u16::from_le_bytes([id_buf[77], id_buf[78]]);
+        info.nvme_ctrl_id = Some(ctrl_id);
+    }
+    let controller_str = String::from_utf8_lossy(&id_buf[24..64]).trim().replace('\0', "");
+    if !controller_str.is_empty() {
+        info.nvme_controller = Some(controller_str);
+    }
+
     let mut smart_buf = vec![0u8; 512];
     {
         let hdr_size = std::mem::size_of::<StorageProtocolCommandHeader>() as u32;
@@ -805,6 +826,15 @@ pub fn enrich_storage_section(sections: &mut [Section]) {
                 storage.push(
                     format!("{name} NVMe Total Read"),
                     format!("{tb:.2} TB ({tbr_bytes} bytes)"),
+                );
+            }
+            if let Some(ref ver) = smart.nvme_version {
+                storage.push(format!("{name} NVMe Version"), ver.clone());
+            }
+            if let Some(ctrl_id) = smart.nvme_ctrl_id {
+                storage.push(
+                    format!("{name} NVMe Controller ID"),
+                    format!("{ctrl_id}"),
                 );
             }
         }

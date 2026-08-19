@@ -35,6 +35,8 @@ src/
 │   ├── logging.rs         async writer thread + 500-line ring buffer, levels
 │   ├── model.rs           Category/Section/DeviceInfo, SensorKind/Reading/Sample,
 │   │                      SensorTrack (min/max/avg/history), format_bytes
+│   │                      (Categories: System, Cpu, Motherboard, Memory, Gpu,
+│   │                      Storage, Network, Devices, Sound)
 │   └── alerts.rs          AlertRule/AlertEvent, evaluate(), default_rules()
 │                          (temperature/voltage/load/frequency range checks)
 ├── platform/
@@ -61,15 +63,34 @@ src/
 │   │                      (GetSystemPowerStatus) + registry GPU + CPUID + SMBIOS
 │   │                      + SMART + NVAPI/ADL + Super I/O + MSR sensors
 │   │                      + CPU per-core clocks + network throughput rate
-│   │                      + monitor/USB/PCIe section integration
+│   │                      + monitor/USB/PCIe/sound section integration
+│   │                      + system security info (UEFI/Secure Boot/HVCI/username)
+│   │                      + network enrichment (MAC/link speed/driver)
 │   ├── windows_cpuid.rs   CPUID-based CPU info via std::arch::x86_64: vendor,
 │   │                      brand, family/model/stepping, cache topology (leaf 4),
-│   │                      supported technologies (AVX-512, AES-NI, etc.),
-│   │                      CPU topology (leaf 0xB/0x1F): packages, physical cores,
-│   │                      SMT threads, per-logical-processor descriptors
+│   │                      200+ supported technologies (SSE/AVX/AVX-512/AMX/CET
+│   │                      and more from leaves 0x01/0x07/0x80000001/0x80000007/
+│   │                      0x80000008), CPU topology (leaf 0xB/0x1F): packages,
+│   │                      physical cores, SMT threads, codename mapping (25+ Intel/
+│   │                      AMD families), socket type, base frequency, TDP/TjMax,
+│   │                      microcode revision, physical/virtual address sizes
 │   ├── windows_smbios.rs  SMBIOS raw tables via GetSystemFirmwareTable(RSMB):
-│   │                      BIOS vendor/version/date, motherboard manufacturer/model,
-│   │                      memory modules (size/kind/speed/manufacturer/part_number)
+│   │                      Types 0/1/2/3/4/7/8/9/27/28/32/41/43:
+│   │                      BIOS vendor/version/date/ROM size/capability flags,
+│   │                      System name/UUID/serial/manufacturer, motherboard
+│   │                      manufacturer/model/serial/asset/location, chassis
+│   │                      type/manufacturer/lock/serial, processor socket/
+│   │                      family/voltage/speed/cores/threads, cache hierarchy
+│   │                      (L1/L2/L3 level/type/size/associativity/line size),
+│   │                      port connectors (USB/SATA/audio/video/PS/2/serial),
+│   │                      system slots (PCIe/M.2 type/width/usage),
+│   │                      cooling devices (fan speed/status), temperature
+│   │                      probes (CPU/PCH/VR/Ambient location/status),
+│   │                      onboard devices (iGPU/Ethernet/Audio/SATA status),
+│   │                      memory SPD (serial/voltage/ranks/bus width/CAS
+│   │                      latencies/timing profiles at all frequencies),
+│   │                      boot status, TPM device info (vendor/version/family),
+│   │                      Intel ME detection via registry, chipset PCH detection
    │   ├── windows_smart.rs   Storage SMART via DeviceIoControl: physical drive
    │   │                      enumeration, IOCTL_STORAGE_QUERY_PROPERTY for bus type,
    │   │                      SMART_RCV_DRIVE_DATA for ATA attributes (health/temp/
@@ -78,13 +99,16 @@ src/
    │   │                      (identify + smart log: temp, %used, spare, power cycles,
    │   │                      host cmds, media errors, unsafe shutdowns,
    │   │                      warning/critical temp thresholds, temp time counters,
-   │   │                      max power, HMB info, total bytes read/written)
+   │   │                      max power, HMB info, total bytes read/written,
+   │   │                      NVMe version, controller ID)
    │   ├── windows_gpu_detail.rs  GPU enrichment: nvidia-smi on Windows (VRAM, clock,
    │   │                          temp, power, driver), enhanced registry parsing,
    │   │                          NVAPI/ADL DLL detection (dynamic LoadLibrary),
    │   │                          vendor resolution via embedded hardware ID database,
    │   │                          Intel GPU architecture lookup (EU/ALU/Xe core counts),
-   │   │                          WMI Win32_VideoController query, GPU resolution load
+   │   │                          GPU codename from PCI device ID, ReBAR support
+   │   │                          detection, WMI Win32_VideoController query,
+   │   │                          GPU resolution load
 │   ├── windows_hwmon.rs   Sensor framework: MSR driver detection + actual IOCTL
 │   │                      reads (IA32_THERM_STATUS, IA32_TEMPERATURE_TARGET/TjMax,
 │   │                      RAPL PKG/DRAM energy), Super I/O register reading
@@ -98,13 +122,17 @@ src/
 │   │                      product code, serial, screen size, gamma, chromaticity,
 │   │                      supported resolutions, native resolution, pixel clock,
 │   │                      monitor name, extension blocks (sRGB, wide color gamut,
-│   │                      HDR metadata)
+│   │                      HDR metadata), digital/analog signal type, video interface
+│   │                      (DVI/HDMI/DisplayPort), DPMS support, display type,
+│   │                      refresh rate range
 │   ├── windows_usb.rs     USB device enumeration from registry: VID/PID from device
 │   │                      instance IDs, USB version (bcdUSB), manufacturer/product
 │   │                      strings, service/driver info, max/current speed
 │   ├── windows_pcie.rs    PCI device enumeration from registry: link speed/width,
 │   │                      ASPM support/status, class codes (mapped to human-readable
 │   │                      names), vendor name via resolve_pci_vendor(), driver info
+│   ├── windows_sound.rs   Audio device detection via HDAUDIO registry enumeration:
+│   │                      adapter name, hardware ID, codec, driver provider/version
 │   └── (platform tests)
 ├── export/
 │   └── report.rs          to_txt / to_html / to_json / to_csv / to_xml
@@ -137,7 +165,8 @@ Platform gating: `#[cfg(target_os = "linux" | "windows")]` in `platform/mod.rs`;
 `winreg` is a Windows-only dependency; `eframe` is the optional `gui` feature.
 Windows modules (`windows_cpuid`, `windows_smbios`, `windows_smart`,
 `windows_gpu_detail`, `windows_hwmon`, `windows_ids`, `windows_monitor`,
-`windows_usb`, `windows_pcie`) are all `#[cfg(target_os = "windows")]`.
+`windows_usb`, `windows_pcie`, `windows_sound`) are all
+`#[cfg(target_os = "windows")]`.
 
 ## 3. Build & Test Commands
 
@@ -227,13 +256,14 @@ Done:
   + SMART log page (temperature, %used, spare, power cycles, host read/write
   cmds, media errors, unsafe shutdowns, **Total Bytes Written/TBW**,
   **warning/critical temperature thresholds**, **NVMe temp time counters**,
-  **max power consumption**, **HMB min/pref/max sizes**, **total bytes read**)
-  — automatic fallback to ATA for SATA.
+  **max power consumption**, **HMB min/pref/max sizes**, **total bytes read**,
+  **NVMe version**, **controller ID**) — automatic fallback to ATA for SATA.
 - Windows GPU enrichment: nvidia-smi on Windows (VRAM, clock, temp, power),
   enhanced registry parsing, NVAPI/ADL DLL detection via LoadLibrary
   (`windows_gpu_detail.rs`), vendor resolution via embedded PCI ID database,
   **Intel GPU architecture lookup** (EU/ALU/Xe core counts for Alder Lake/
-  Rocket Lake via `INTEL_GPU_SPECS` table), **WMI Win32_VideoController
+  Rocket Lake via `INTEL_GPU_SPECS` table), **GPU codename** from PCI device
+  ID, **ReBAR support** detection via registry, **WMI Win32_VideoController
   query** (driver version, adapter RAM, current resolution, max refresh rate),
   **GPU resolution load** percentage.
 - Windows sensor framework: MSR driver detection + actual IOCTL reads
@@ -248,20 +278,88 @@ Done:
 - Windows monitor EDID parsing: reads EDID from registry, parses manufacturer
   ID, product code, serial, screen size, gamma, chromaticity, supported
   resolutions, native resolution, pixel clock, extension blocks (sRGB, wide
-  color gamut, HDR) (`windows_monitor.rs`).
+  color gamut, HDR), signal type (digital/analog), video interface, DPMS
+  support, display type, refresh rate range (`windows_monitor.rs`).
 - Windows USB device enumeration: registry-based scan of `HKLM\...\Enum\USB`,
-  extracts VID/PID from device instance IDs, reads USB version, manufacturer,
-  product strings, service/driver info (`windows_usb.rs`).
+  extracts VID/PID from device instance IDs, reads USB version (with REG_BINARY
+  fallback for bcdUSB), manufacturer, product strings, service/driver info,
+  max power (mA), speed capabilities, serial number, location path
+  (`windows_usb.rs`).
 - Windows PCIe device enumeration: registry-based scan of `HKLM\...\Enum\PCI`,
-  reads link speed/width, ASPM support/status, class codes (mapped to
-  human-readable names), vendor name via `resolve_pci_vendor()`, driver info
-  (`windows_pcie.rs`).
+  reads link speed/width, ASPM support/status, class codes (from `Class`
+  registry REG_SZ hex, mapped to human-readable names), vendor name via
+  `resolve_pci_vendor()`, driver info (`windows_pcie.rs`).
+- Windows audio device detection: HDAUDIO registry enumeration for adapter
+  name, hardware ID, codec, driver provider/version (`windows_sound.rs`).
+- Windows system security info: UEFI boot mode, Secure Boot status,
+  Virtualization Based Security, username, product name, build number
+  (registry queries in `windows.rs`).
+- Windows network enrichment: MAC address, link speed, driver version/date,
+  manufacturer from adapter registry (`enrich_network_sections()`).
+- CPU comprehensive feature detection: 200+ flags from CPUID leaves 0x01,
+  0x07, 0x80000001, 0x80000007, 0x80000008 — matching HWiNFO64's standard
+  and extended feature flag output (`windows_cpuid.rs`).
+- CPU codename mapping: 25+ Intel/AMD microarchitectures (Alder Lake, Raptor
+  Lake, Zen 1-5, etc.) from family/model, plus socket type, base frequency,
+  TDP/TjMax, microcode revision, physical/virtual address sizes.
+- CPU SKU features: Hyper-Threading, AVX2, VAES, AVX-512F, SHA, NX, SYSCALL
+  from CPUID leaves 0x01, 0x07, 0x80000001.
+- CPU vulnerability mitigations: Meltdown, Spectre v2, SSBD status from
+  Windows registry (FeatureSettingsOverride) (`windows_cpuid.rs`).
+- SMBIOS motherboard enrichment: serial number, asset tag, location for
+  baseboard (Type 2); chassis info — manufacturer, type (Desktop/Laptop/Tower),
+  lock, serial, asset tag (Type 3); processor socket — designation, family name,
+  voltage, max/current speed, core/thread count, status (Type 4).
+- Intel ME / chipset detection via registry queries (ME version, product
+  version, firmware status, PCH device name) (`windows_smbios.rs`).
+- NVMe Identify Controller enrichment: NVMe specification version, controller
+  ID from Identify Controller data (`windows_smart.rs`).
+- GPU codename from PCI device ID lookup, ReBAR support detection via
+  registry (`windows_gpu_detail.rs`).
+- Monitor EDID enhancements: digital/analog signal type, video interface
+  (DVI/HDMI/DisplayPort), DPMS standby/suspend/active-off support,
+  display type, refresh rate range, color gamut coverage (sRGB/AdobeRGB/
+  DCI-P3/NTSC/BT.2020 percentages from correctly extracted chromaticity
+  coordinates per EDID spec byte layout) (`windows_monitor.rs`).
+- CPU enhanced features from CPUID: Turbo Boost/Turbo Boost 3.0/Max 3.0,
+  HWP, EIST/SpeedStep, TM1/TM2, prefetchers (MLC Streamer/Spatial, DCU
+  Streamer/IP), x2APIC, FSGSBASE, BMI1/2, AVX512-F, SHA
+  (`windows_cpuid.rs`).
+- SMBIOS cache hierarchy: L1/L2/L3 cache level, type, size, associativity,
+  line size, write mode from Type 7 (`windows_smbios.rs`).
+- SMBIOS TPM info: vendor, version, firmware version, family from Type 43
+  (`windows_smbios.rs`).
+- SMBIOS boot status: boot error status from Type 32 (`windows_smbios.rs`).
+- BIOS ROM size, feature flags (ISA/MCA/EISA/PCI/Plug and Play/Boot from
+  CD/Flashable BIOS) from SMBIOS Type 0 (`windows_smbios.rs`).
+- DRAM frequency sensor from WMI Win32_PhysicalMemory in `refresh()`
+  (`windows.rs`).
+- SMBIOS port connectors: Type 8 for USB/SATA/audio/video/PS/2/serial ports
+  with internal/external references and connector type
+  (`windows_smbios.rs`).
+- SMBIOS system slots: Type 9 for PCIe/M.2 slots with slot type, data bus
+  width, current usage (Available/In use)
+  (`windows_smbios.rs`).
+- SMBIOS cooling devices: Type 27 for fan speed (RPM) and status
+  (`windows_smbios.rs`).
+- SMBIOS temperature probes: Type 28 for CPU/PCH/VR/Ambient probes with
+  location and status (`windows_smbios.rs`).
+- SMBIOS onboard devices: Type 41 for Video Adapter/Ethernet/Audio/SATA
+  controllers with enabled/disabled status (`windows_smbios.rs`).
+- SMBIOS processor microcode revision from Type 4 structure
+  (`windows_smbios.rs`).
+- SMBIOS memory SPD enhancements: serial number, voltage (1.2V/1.35V/1.5V),
+  ranks, bus width, supported CAS latencies bitmap, timing profiles at
+  multiple frequencies (CAS/tRCD/tRP/tRAS) for DDR4/DDR5
+  (`windows_smbios.rs`).
 - Shared `sysinfo_sections()` summary builder (identical shape on both OSes).
 - Export: TXT / HTML / JSON / CSV / XML (`report.rs`).
 - CSV sensor logging: `--log-csv <path>` in CLI for periodic sensor export.
 - SMTP e-mail of the report (`core::email`, plain `std::net`, feature `smtp`,
   no external dependencies) — CLI `--email` + GUI button.
-- CLI (dump / monitor / export / email / bench / log levels / CSV logging).
+- CLI (dump / monitor / export / email / bench / log levels / CSV logging /
+  version flag). Enhanced monitor table output with kind grouping and column
+  headers.
 - GUI: background sensor worker thread (mpsc), collapsible summary sections
   with category-specific colors, color-coded sensor values (green/yellow/red
   by threshold), system overview bar (hostname, OS, uptime), sparklines,
@@ -274,6 +372,13 @@ Done:
   (fallback when sysinfo Components is empty), battery status via
   GetSystemPowerStatus (charge %, remaining time, AC state). Sensor count increased
   from 14 to 40+ on typical systems.
+- SMBIOS subsystem expanded to cover 11 SMBIOS structure types (0/1/2/3/4/7/8/9/27/28/32/41/43):
+  BIOS, System, Baseboard, Chassis, Processor, Cache, Port Connectors, System Slots,
+  Cooling Devices, Temperature Probes, Boot Status, Onboard Devices, TPM Device.
+- Bug fixes: PCI class codes now read from `Class` registry (REG_SZ hex) instead
+  of `ClassGUID`; USB version falls back to REG_BINARY read for `bcdUSB`; EDID
+  chromaticity coordinates extracted per correct EDID spec byte layout (bytes 25-26
+  packed low 2 bits, bytes 27-34 MSBs).
 
 Open items:
 - [ ] Validate Windows collector on real hardware: CPUID topology, SMBIOS, SMART
@@ -286,16 +391,14 @@ Open items:
       then prefer a local relay or trusted network.
 - [ ] AMD SMU temperature reading via PCI config space (IOCTLs ready in
       `windows_hwmon.rs`, needs SMU mailbox address discovery).
-- [ ] NVMe/PCIe link-rate reporting (sysinfo exposes no NVMe kind yet).
-- [ ] SPD byte-level JEDEC DDR4/DDR5 parsing (manufacturer, timings CL/tRCD/
-      tRP/tRAS, XMP 2.0/3.0/EXPO profiles) — requires SMBus driver access.
+- [ ] SPD byte-level JEDEC DDR4/DDR5 parsing: XMP 2.0/3.0/EXPO profiles,
+      module manufacturer/die manufacturer — requires SMBus driver access for
+      raw SPD EEPROM reads. Type 17 SMBIOS already provides timing profiles
+      at all supported CAS latencies without kernel drivers.
 - [ ] Intel/AMD iGPU temperature, load, and clock sensors — requires DXCore API
       (Windows 11+) or vendor-specific driver hooks; no simple WMI fallback.
-- [ ] WMI GPU enumeration via `wmi` crate for non-NVIDIA adapters.
 - [ ] Super I/O extension: ITE chip support, additional voltage/temp/fan banks.
-- [ ] Packaging (`.deb`/Windows installer) and `--version` output.
-- [ ] `hwinfo --monitor` table output (currently prints raw readings).
-- [ ] GPU hotspot temperature (requires driver-specific APIs).
+- [ ] Packaging (`.deb`/Windows installer).
 
 Known spec-vs-implementation naming differences (no behavioral impact):
 - `SensorKind::Fan` vs spec `FanSpeed` — affects serialization key "fan" vs

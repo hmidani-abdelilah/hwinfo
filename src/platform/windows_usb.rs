@@ -210,7 +210,46 @@ fn enumerate_usb_hubs(parent_path: &str, device_h: isize) -> Vec<UsbDeviceInfo> 
             let dp_h = reg_open_key(HKEY_LOCAL_MACHINE, &dev_params_path);
 
             let usb_version = if let Some(dph) = dp_h {
-                let v = reg_query_u32(dph, "bcdUSB").unwrap_or(0);
+                // bcdUSB may be REG_BINARY (2 bytes) or REG_DWORD
+                let v = match reg_query_u32(dph, "bcdUSB") {
+                    Some(val) => val,
+                    None => {
+                        // Try reading as REG_BINARY
+                        let wide_name = to_wide("bcdUSB");
+                        let mut type_ = 0u32;
+                        let mut size = 0u32;
+                        let rc = unsafe {
+                            RegQueryValueExW(
+                                dph,
+                                wide_name.as_ptr(),
+                                std::ptr::null_mut(),
+                                &mut type_,
+                                std::ptr::null_mut(),
+                                &mut size,
+                            )
+                        };
+                        if rc == 0 && size >= 2 {
+                            let mut buf = vec![0u8; size as usize];
+                            let rc = unsafe {
+                                RegQueryValueExW(
+                                    dph,
+                                    wide_name.as_ptr(),
+                                    std::ptr::null_mut(),
+                                    &mut type_,
+                                    buf.as_mut_ptr(),
+                                    &mut size,
+                                )
+                            };
+                            if rc == 0 && buf.len() >= 2 {
+                                u16::from_le_bytes([buf[0], buf[1]]) as u32
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    }
+                };
                 unsafe { RegCloseKey(dph); }
                 match v {
                     0x0100 => "1.0".to_string(),
@@ -221,7 +260,8 @@ fn enumerate_usb_hubs(parent_path: &str, device_h: isize) -> Vec<UsbDeviceInfo> 
                     0x0310 => "3.1".to_string(),
                     0x0320 => "3.2".to_string(),
                     0x0330 => "3.3".to_string(),
-                    _ => format!("{}.{}", (v >> 8) & 0xFF, v & 0xFF),
+                    _ if v > 0 => format!("{}.{}", (v >> 8) & 0xFF, v & 0xFF),
+                    _ => String::new(),
                 }
             } else {
                 String::new()
@@ -249,7 +289,49 @@ fn enumerate_usb_hubs(parent_path: &str, device_h: isize) -> Vec<UsbDeviceInfo> 
                 .or_else(|| reg_query_string(sub_h, "DeviceDesc"))
                 .unwrap_or_default();
 
+            // Read max power from Device Parameters (bcdDevice = power in 2mA units)
+            if let Some(dph) = reg_open_key(HKEY_LOCAL_MACHINE, &dev_params_path) {
+                if let Some(dev_id) = reg_query_string(dph, "DeviceID") {
+                    let _ = dev_id;
+                }
+                unsafe { RegCloseKey(dph); }
+            }
+
+            // Max power from Device Parameters\WDF subkeys or from Descriptors
+            info.max_power_ma = reg_open_key(HKEY_LOCAL_MACHINE, &dev_params_path)
+                .and_then(|dph| {
+                    let power = reg_query_u32(dph, "MaxPower");
+                    unsafe { RegCloseKey(dph); }
+                    power
+                });
+
+            // Read speed capabilities from Device Parameters
+            info.max_speed = reg_open_key(HKEY_LOCAL_MACHINE, &dev_params_path)
+                .and_then(|dph| {
+                    let speed = reg_query_u32(dph, "SupportedUSBSpeeds");
+                    unsafe { RegCloseKey(dph); }
+                    speed
+                })
+                .map(|v| match v {
+                    0x01 => "Low-speed (1.5 Mbps)".to_string(),
+                    0x02 => "Full-speed (12 Mbps)".to_string(),
+                    0x04 => "High-speed (480 Mbps)".to_string(),
+                    0x08 => "Super-speed (5 Gbps)".to_string(),
+                    0x10 => "Super-speed+ (10 Gbps)".to_string(),
+                    _ => format!("0x{v:02X}"),
+                })
+                .unwrap_or_default();
+
+            // Location info from LocationInformation
+            let location = reg_query_string(sub_h, "LocationInformation").unwrap_or_default();
+
+            info.serial = reg_query_string(sub_h, "SerialNumber").unwrap_or_default();
+
             unsafe { RegCloseKey(sub_h); }
+
+            if !location.is_empty() {
+                info.name.push_str(&format!(" [{location}]"));
+            }
 
             devices.push(info);
         }
@@ -298,6 +380,9 @@ pub fn usb_device_sections() -> Vec<Section> {
         }
         sec.push(label.clone(), detail);
 
+        if !dev.max_speed.is_empty() {
+            sec.push(format!("{label} Speed"), dev.max_speed.clone());
+        }
         if !dev.driver_desc.is_empty() {
             sec.push(format!("{label} Driver"), dev.driver_desc.clone());
         }

@@ -294,7 +294,9 @@ fn enumerate_pci_devices(parent_path: &str, parent_h: isize) -> Vec<PciDeviceInf
                 String::new()
             };
 
-            let class_code = reg_query_u32(inst_h, "ClassGUID").unwrap_or(0);
+            let class_code = reg_query_string(inst_h, "Class")
+                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0);
 
             let (link_speed, link_width, aspm_support, aspm_status) = parse_pcie_link_info(inst_h);
 

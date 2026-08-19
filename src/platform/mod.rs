@@ -31,6 +31,8 @@ mod windows_usb;
 #[cfg(target_os = "windows")]
 mod windows_pcie;
 #[cfg(target_os = "windows")]
+mod windows_sound;
+#[cfg(target_os = "windows")]
 pub use windows::WindowsCollector as DefaultCollector;
 
 /// Sections derived purely from `sysinfo`; shared by both platforms so the

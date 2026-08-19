@@ -125,6 +125,55 @@ fn parse_edid(edid: &[u8]) -> Option<Section> {
 
     let mut sec = Section::new(Category::Devices);
 
+    let input_type = edid[20];
+    if input_type & 0x80 != 0 {
+        let bits = (input_type >> 4) & 0x03;
+        let depth = match bits {
+            0 => "6 bits per primary color",
+            1 => "8 bits per primary color",
+            2 => "10 bits per primary color",
+            3 => "12 bits per primary color",
+            _ => "Unknown",
+        };
+        sec.push("Signal Type", "Digital".to_string());
+        sec.push("Color Bit Depth", depth.to_string());
+
+        let digital_config = input_type & 0x0F;
+        let video_interface = match digital_config {
+            0 => "Undefined",
+            1 => "DVI",
+            2 => "HDMI-a",
+            3 => "HDMI-b",
+            4 => "MDDI",
+            5 => "DisplayPort",
+            _ => "Other",
+        };
+        if digital_config != 0 {
+            sec.push("Video Interface", video_interface.to_string());
+        }
+    } else {
+        let video_std = input_type & 0x0F;
+        let std_str = match video_std {
+            0x00 => "Monochrome",
+            0x01 => "RGB",
+            0x02 => "Non-RGB",
+            0x03 => "Undefined",
+            _ => "Other",
+        };
+        sec.push("Signal Type", "Analog".to_string());
+        sec.push("Video Standard", std_str.to_string());
+
+        let level = (input_type >> 3) & 0x03;
+        let level_str = match level {
+            0 => "0.7/0.3 V",
+            1 => "0.714/0.286 V",
+            2 => "1.0/0.4 V",
+            3 => "0.7/0.0 V",
+            _ => "Unknown",
+        };
+        sec.push("Signal Level", level_str.to_string());
+    }
+
     let manufacturer = u16::from_le_bytes([edid[8], edid[9]]);
     let mfr_str = manufacturer_id_from_bytes(manufacturer);
     sec.push("EDID Manufacturer ID", mfr_str);
@@ -159,25 +208,26 @@ fn parse_edid(edid: &[u8]) -> Option<Section> {
         sec.push("Gamma", format!("{gamma:.2}"));
     }
 
-    let chroma_rgb =
-        (edid[25] as u32) | ((edid[26] as u32) << 8) | ((edid[27] as u32) << 16);
-    let chroma_white = (edid[28] as u16) | ((edid[29] as u16) << 8);
+    // EDID chromaticity: byte 25 = packed low 2 bits of Rx/Ry/Gx/Gy
+    //                    byte 26 = packed low 2 bits of Bx/By/Wx/Wy
+    //                    bytes 27-34 = 8 MSBs of Rx,Ry,Gx,Gy,Bx,By,Wx,Wy
+    let rx_lo = (edid[25] >> 6) & 0x03;
+    let ry_lo = (edid[25] >> 4) & 0x03;
+    let gx_lo = (edid[25] >> 2) & 0x03;
+    let gy_lo = edid[25] & 0x03;
+    let bx_lo = (edid[26] >> 6) & 0x03;
+    let by_lo = (edid[26] >> 4) & 0x03;
+    let wx_lo = (edid[26] >> 2) & 0x03;
+    let wy_lo = edid[26] & 0x03;
 
-    let red_x = (((chroma_rgb & 0x03) as f64) * 256.0 + (edid[25] as f64)) / 1024.0;
-    let red_y =
-        (((chroma_rgb >> 2) & 0x03) as f64 * 64.0 + ((edid[26] as f64) / 4.0)) / 1024.0;
-    let green_x =
-        (((chroma_rgb >> 4) & 0x03) as f64 * 256.0 + ((edid[25] as f64) / 16.0)) / 1024.0;
-    let green_y =
-        (((chroma_rgb >> 6) & 0x03) as f64 * 64.0 + ((edid[26] as f64) / 64.0)) / 1024.0;
-    let blue_x =
-        (((chroma_rgb >> 8) & 0x03) as f64 * 256.0 + ((edid[25] as f64) / 256.0)) / 1024.0;
-    let blue_y = (((chroma_rgb >> 10) & 0x03) as f64 * 64.0
-        + ((edid[26] as f64) / 4096.0))
-        / 1024.0;
-    let white_x = ((chroma_white & 0x03) as f64 * 256.0 + (edid[27] as f64)) / 1024.0;
-    let white_y =
-        (((chroma_white >> 2) & 0x03) as f64 * 64.0 + ((edid[28] as f64) / 4.0)) / 1024.0;
+    let red_x = ((edid[27] as u32) << 2 | rx_lo as u32) as f64 / 1024.0;
+    let red_y = ((edid[28] as u32) << 2 | ry_lo as u32) as f64 / 1024.0;
+    let green_x = ((edid[29] as u32) << 2 | gx_lo as u32) as f64 / 1024.0;
+    let green_y = ((edid[30] as u32) << 2 | gy_lo as u32) as f64 / 1024.0;
+    let blue_x = ((edid[31] as u32) << 2 | bx_lo as u32) as f64 / 1024.0;
+    let blue_y = ((edid[32] as u32) << 2 | by_lo as u32) as f64 / 1024.0;
+    let white_x = ((edid[33] as u32) << 2 | wx_lo as u32) as f64 / 1024.0;
+    let white_y = ((edid[34] as u32) << 2 | wy_lo as u32) as f64 / 1024.0;
 
     sec.push(
         "Chromaticity Coordinates",
@@ -186,11 +236,51 @@ fn parse_edid(edid: &[u8]) -> Option<Section> {
         ),
     );
 
+    // Color Gamut coverage from chromaticity coordinates
+    fn triangle_area(x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) -> f64 {
+        ((x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)).abs() * 0.5
+    }
+
+    // Standard gamut triangles in CIE xy chromaticity
+    struct GamutRef {
+        name: &'static str,
+        rx: f64,
+        ry: f64,
+        gx: f64,
+        gy: f64,
+        bx: f64,
+        by: f64,
+    }
+    let standards: &[GamutRef] = &[
+        GamutRef { name: "sRGB", rx: 0.64, ry: 0.33, gx: 0.30, gy: 0.60, bx: 0.15, by: 0.06 },
+        GamutRef { name: "AdobeRGB", rx: 0.7347, ry: 0.2653, gx: 0.1596, gy: 0.8404, bx: 0.0366, by: 0.0001 },
+        GamutRef { name: "DCI-P3", rx: 0.7400, ry: 0.2700, gx: 0.2700, gy: 0.7100, bx: 0.1000, by: 0.0200 },
+        GamutRef { name: "NTSC", rx: 0.6300, ry: 0.3400, gx: 0.3100, gy: 0.5950, bx: 0.1550, by: 0.0700 },
+        GamutRef { name: "BT.2020", rx: 0.7080, ry: 0.2920, gx: 0.1700, gy: 0.7970, bx: 0.1310, by: 0.0460 },
+    ];
+
+    let monitor_area = triangle_area(red_x, red_y, green_x, green_y, blue_x, blue_y);
+    if monitor_area > 0.001 {
+        let mut gamut_parts = Vec::new();
+        for std in standards {
+            let std_area = triangle_area(std.rx, std.ry, std.gx, std.gy, std.bx, std.by);
+            if std_area > 0.001 {
+                let coverage = (monitor_area / std_area) * 100.0;
+                gamut_parts.push(format!("{}: {:.1}%", std.name, coverage));
+            }
+        }
+        if !gamut_parts.is_empty() {
+            sec.push("Color Gamut Coverage", gamut_parts.join(", "));
+        }
+    }
+
     let mut resolutions: Vec<String> = Vec::new();
 
     let mut pixel_clock_max: u32 = 0;
     let mut h_active_max: u32 = 0;
     let mut v_active_max: u32 = 0;
+    let mut refresh_min: f64 = f64::MAX;
+    let mut refresh_max: f64 = 0.0;
 
     for d in 0..4u32 {
         let off = 54 + (d as usize) * 18;
@@ -243,6 +333,12 @@ fn parse_edid(edid: &[u8]) -> Option<Section> {
                     "{}x{} @ {:.0} Hz",
                     h_active, v_active, refresh
                 ));
+                if refresh < refresh_min {
+                    refresh_min = refresh;
+                }
+                if refresh > refresh_max {
+                    refresh_max = refresh;
+                }
         }
 
         if pixel_clock > pixel_clock_max {
@@ -273,6 +369,41 @@ fn parse_edid(edid: &[u8]) -> Option<Section> {
             format!("{} MHz", pixel_clock_max / 1000),
         );
     }
+
+    if refresh_min < f64::MAX && refresh_max > 0.0 && refresh_max > refresh_min {
+        sec.push(
+            "Refresh Rate Range",
+            format!("{:.0} - {:.0} Hz", refresh_min, refresh_max),
+        );
+    } else if refresh_max > 0.0 {
+        sec.push(
+            "Max Refresh Rate",
+            format!("{:.0} Hz", refresh_max),
+        );
+    }
+
+    let features = edid[24];
+    let mut dpms = Vec::new();
+    if features & 0x80 != 0 {
+        dpms.push("Standby");
+    }
+    if features & 0x40 != 0 {
+        dpms.push("Suspend");
+    }
+    if features & 0x20 != 0 {
+        dpms.push("Active-Off");
+    }
+    if !dpms.is_empty() {
+        sec.push("DPMS Support", dpms.join(", "));
+    }
+    let dim_type = (features >> 3) & 0x03;
+    let display_type_str = match dim_type {
+        0x01 => "RGB/Color",
+        0x02 => "Grayscale",
+        0x03 => "Multicolor",
+        _ => "Undefined",
+    };
+    sec.push("Display Type", display_type_str.to_string());
 
     let ext_count = if edid.len() > 126 { edid[126] } else { 0 };
     if ext_count > 0 {

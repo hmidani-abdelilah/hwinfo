@@ -225,6 +225,7 @@ fn category_color(cat: crate::core::model::Category) -> egui::Color32 {
         Category::Network => egui::Color32::from_rgb(50, 180, 200),
         Category::Devices => egui::Color32::from_rgb(220, 200, 60),
         Category::Motherboard => egui::Color32::from_rgb(150, 150, 150),
+        Category::Sound => egui::Color32::from_rgb(200, 120, 80),
     }
 }
 

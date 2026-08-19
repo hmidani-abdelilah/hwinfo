@@ -11,6 +11,7 @@ pub enum Category {
     Storage,
     Network,
     Devices,
+    Sound,
 }
 
 impl Category {
@@ -24,6 +25,7 @@ impl Category {
             Category::Storage => "Storage",
             Category::Network => "Network",
             Category::Devices => "Devices",
+            Category::Sound => "Sound",
         }
     }
 }
